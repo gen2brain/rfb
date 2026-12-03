@@ -64,7 +64,11 @@ func (c *Conn) update() error {
 			return nil
 		case encDesktopSize:
 			flush()
-			c.resize(w, h)
+
+			if err := c.resize(w, h); err != nil {
+				return err
+			}
+
 			c.pending = append(c.pending, ResizeEvent{Width: w, Height: h})
 
 			continue
@@ -98,6 +102,8 @@ func (c *Conn) update() error {
 			err = c.hextile(x, y, w, h)
 		case encZRLE:
 			err = c.zrleRect(x, y, w, h)
+		case encTight:
+			err = c.tightRect(x, y, w, h)
 		default:
 			err = fmt.Errorf("%w: encoding %d", ErrProtocol, encoding)
 		}

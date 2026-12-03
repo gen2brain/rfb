@@ -79,6 +79,7 @@ type Conn struct {
 	name    string
 	version int
 	zrle    *inflater
+	tight   [4]*inflater
 	scratch []byte
 }
 
@@ -87,13 +88,24 @@ const (
 	encCopyRect    = 1
 	encRRE         = 2
 	encHextile     = 5
+	encTight       = 7
 	encZRLE        = 16
 	encCursor      = -239
 	encDesktopSize = -223
 	encLastRect    = -224
+	encQuality     = -32
+	encCompress    = -256
 )
 
-const handshakeTimeout = 30 * time.Second
+const (
+	jpegQuality   = 8
+	compressLevel = 6
+)
+
+const (
+	handshakeTimeout = 30 * time.Second
+	maxPixels        = 64 << 20
+)
 
 // Dial connects to address, logs in and asks for the first frame.
 func Dial(ctx context.Context, address string, cfg *Config) (*Conn, error) {
@@ -268,14 +280,18 @@ func (c *Conn) handshake(cfg *Config) error {
 	}
 
 	c.name = string(b)
-	c.resize(width, height)
+
+	if err := c.resize(width, height); err != nil {
+		return err
+	}
 
 	format := []byte{0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0}
 	if err := c.send(format); err != nil {
 		return err
 	}
 
-	encodings := []int32{encZRLE, encHextile, encCopyRect, encRRE, encRaw, encCursor, encDesktopSize, encLastRect}
+	encodings := []int32{encTight, encZRLE, encHextile, encCopyRect, encRRE, encRaw, encCursor, encDesktopSize, encLastRect,
+		encQuality + jpegQuality, encCompress + compressLevel}
 	msg := []byte{2, 0, 0, byte(len(encodings))}
 
 	for _, e := range encodings {
@@ -289,11 +305,17 @@ func (c *Conn) handshake(cfg *Config) error {
 	return c.request(false)
 }
 
-func (c *Conn) resize(width, height int) {
+func (c *Conn) resize(width, height int) error {
+	if width*height > maxPixels {
+		return fmt.Errorf("%w: desktop of %dx%d", ErrProtocol, width, height)
+	}
+
 	c.mu.Lock()
 	c.width, c.height = width, height
 	c.pix = make([]byte, width*height*4)
 	c.mu.Unlock()
+
+	return nil
 }
 
 func (c *Conn) request(incremental bool) error {

@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/jpeg"
 	"io"
 	"math/big"
 	"math/bits"
@@ -31,6 +32,8 @@ type server struct {
 	height   int
 	zw       *zlib.Writer
 	zbuf     bytes.Buffer
+	tw       [4]*zlib.Writer
+	tbuf     [4]bytes.Buffer
 }
 
 func (s *server) read(n int) []byte {
@@ -376,6 +379,230 @@ func (s *server) zrleRect(img []byte, width, x, y, w, h int, mode int) []byte {
 	out = binary.BigEndian.AppendUint32(out, uint32(s.zbuf.Len()))
 
 	return append(out, s.zbuf.Bytes()...)
+}
+
+func compactLength(out []byte, n int) []byte {
+	if n < 0x80 {
+		return append(out, byte(n))
+	}
+
+	if n < 0x4000 {
+		return append(out, byte(n)|0x80, byte(n>>7))
+	}
+
+	return append(out, byte(n)|0x80, byte(n>>7)|0x80, byte(n>>14))
+}
+
+func (s *server) tightData(out []byte, stream int, plain []byte) []byte {
+	if len(plain) < tightMinZlib {
+		return append(out, plain...)
+	}
+
+	if s.tw[stream] == nil {
+		s.tw[stream] = zlib.NewWriter(&s.tbuf[stream])
+	}
+
+	s.tbuf[stream].Reset()
+	s.tw[stream].Write(plain)
+	s.tw[stream].Flush()
+
+	out = compactLength(out, s.tbuf[stream].Len())
+
+	return append(out, s.tbuf[stream].Bytes()...)
+}
+
+func (s *server) tightRect(img []byte, width, x, y, w, h int, mode string, stream int, reset bool) []byte {
+	out := rectHead(x, y, w, h, encTight)
+	control := byte(stream << 4)
+
+	if reset {
+		control |= 1 << stream
+		s.tw[stream] = nil
+	}
+
+	var rgb []byte
+
+	for j := 0; j < h; j++ {
+		for i := 0; i < w; i++ {
+			p := pixel(img, width, x+i, y+j)
+			rgb = append(rgb, p[2], p[1], p[0])
+		}
+	}
+
+	switch mode {
+	case "fill":
+		return append(out, tightFill<<4, rgb[0], rgb[1], rgb[2])
+	case "jpeg":
+		rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+		for i := 0; i < w*h; i++ {
+			rgba.Pix[i*4], rgba.Pix[i*4+1], rgba.Pix[i*4+2], rgba.Pix[i*4+3] = rgb[i*3], rgb[i*3+1], rgb[i*3+2], 255
+		}
+
+		var buf bytes.Buffer
+
+		jpeg.Encode(&buf, rgba, &jpeg.Options{Quality: 95})
+
+		out = append(out, tightJPEG<<4)
+		out = compactLength(out, buf.Len())
+
+		return append(out, buf.Bytes()...)
+	case "copy":
+		return s.tightData(append(out, control), stream, rgb)
+	case "explicit copy":
+		return s.tightData(append(out, control|0x40, tightCopy), stream, rgb)
+	case "palette":
+		var (
+			palette []byte
+			indexes []byte
+		)
+
+		for i := 0; i < len(rgb); i += 3 {
+			found := -1
+
+			for k := 0; k < len(palette); k += 3 {
+				if bytes.Equal(palette[k:k+3], rgb[i:i+3]) {
+					found = k / 3
+				}
+			}
+
+			if found < 0 {
+				found = len(palette) / 3
+				palette = append(palette, rgb[i:i+3]...)
+			}
+
+			indexes = append(indexes, byte(found))
+		}
+
+		out = append(out, control|0x40, tightPalette, byte(len(palette)/3-1))
+		out = append(out, palette...)
+
+		if len(palette) == 6 {
+			stride := (w + 7) / 8
+			packed := make([]byte, stride*h)
+
+			for j := 0; j < h; j++ {
+				for i := 0; i < w; i++ {
+					packed[j*stride+i/8] |= indexes[j*w+i] << (7 - i%8)
+				}
+			}
+
+			indexes = packed
+		}
+
+		return s.tightData(out, stream, indexes)
+	case "gradient":
+		residual := make([]byte, len(rgb))
+
+		for j := 0; j < h; j++ {
+			for i := 0; i < w; i++ {
+				for k := 0; k < 3; k++ {
+					predicted := 0
+
+					if j > 0 {
+						predicted = int(rgb[((j-1)*w+i)*3+k])
+					}
+
+					if i > 0 {
+						predicted += int(rgb[(j*w+i-1)*3+k])
+
+						if j > 0 {
+							predicted -= int(rgb[((j-1)*w+i-1)*3+k])
+						}
+					}
+
+					residual[(j*w+i)*3+k] = rgb[(j*w+i)*3+k] - byte(min(max(predicted, 0), 255))
+				}
+			}
+		}
+
+		return s.tightData(append(out, control|0x40, tightGradient), stream, residual)
+	}
+
+	panic(mode)
+}
+
+func TestTight(t *testing.T) {
+	const width, height = 150, 100
+
+	s := &server{version: "RFB 003.008\n", types: []byte{secNone}, width: width, height: height}
+
+	c, err := connect(t, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	smooth := make([]byte, width*height*4)
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			copy(smooth[(y*width+x)*4:], []byte{byte(x), byte(y * 2), byte(x + y)})
+		}
+	}
+
+	steps := []struct {
+		name   string
+		img    []byte
+		mode   string
+		stream int
+		reset  bool
+		w, h   int
+	}{
+		{"fill", picture(width, height, 1), "fill", 0, false, width, height},
+		{"copy", picture(width, height, 0), "copy", 0, false, width, height},
+		{"copy on the same stream", picture(width, height, 7), "copy", 0, false, width, height},
+		{"explicit copy on another stream", picture(width, height, 0), "explicit copy", 3, false, width, height},
+		{"copy after a reset", picture(width, height, 0), "copy", 0, true, width, height},
+		{"copy too small for zlib", picture(width, height, 0), "copy", 1, false, 3, 1},
+		{"2 colors", picture(width, height, 2), "palette", 1, false, width, height},
+		{"2 colors, odd width", picture(width, height, 2), "palette", 1, false, 13, 7},
+		{"40 colors", picture(width, height, 40), "palette", 2, false, width, height},
+		{"256 colors", picture(width, height, 256), "palette", 2, false, width, height},
+		{"11 bytes are not compressed", picture(width, height, 0), "palette", 2, false, 11, 1},
+		{"12 bytes are compressed", picture(width, height, 0), "palette", 2, false, 12, 1},
+		{"gradient", smooth, "gradient", 2, false, width, height},
+		{"gradient of noise", picture(width, height, 0), "gradient", 1, false, 31, 17},
+		{"jpeg", smooth, "jpeg", 0, false, 64, 48},
+	}
+
+	go func() {
+		defer func() { recover() }()
+
+		for _, step := range steps {
+			s.update(s.tightRect(step.img, width, 0, 0, step.w, step.h, step.mode, step.stream, step.reset))
+		}
+
+		bad := append(rectHead(0, 0, 4, 4, encTight), 0xA0)
+		s.nc.Write(append([]byte{0, 0, 0, 1}, bad...))
+	}()
+
+	for _, step := range steps {
+		ev, err := c.Receive()
+		if err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+
+		if u, ok := ev.(UpdateEvent); !ok || len(u.Rects) != 1 || u.Rects[0] != image.Rect(0, 0, step.w, step.h) {
+			t.Fatalf("%s: event %+v", step.name, ev)
+		}
+
+		c.Frame(func(pix []byte, _, _ int) {
+			for y := 0; y < step.h; y++ {
+				for x := 0; x < step.w; x++ {
+					got, want := pix[(y*width+x)*4:(y*width+x)*4+3], step.img[(y*width+x)*4:(y*width+x)*4+3]
+
+					for k := range got {
+						off := int(got[k]) - int(want[k])
+						if step.mode != "jpeg" && off != 0 || off > 12 || off < -12 {
+							t.Fatalf("%s: pixel %d,%d is %v, want %v", step.name, x, y, got, want)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	if _, err := c.Receive(); !errors.Is(err, ErrProtocol) {
+		t.Errorf("unknown Tight type: %v", err)
+	}
 }
 
 func picture(width, height, colors int) []byte {
