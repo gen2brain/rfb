@@ -22,6 +22,8 @@ var (
 	ErrSecurity = errors.New("rfb: no usable security type")
 	// ErrTLS is returned when the encrypted channel cannot be set up, for example for a certificate that is not trusted.
 	ErrTLS = errors.New("rfb: TLS failed")
+	// ErrResize is returned by SetSize when the server cannot change the size of its desktop.
+	ErrResize = errors.New("rfb: the server does not resize its desktop")
 	// ErrProtocol is returned when the server sends something the protocol does not allow.
 	ErrProtocol = errors.New("rfb: protocol error")
 )
@@ -83,6 +85,7 @@ type Conn struct {
 	pending []Event
 	rearm   func()
 	host    string
+	screen  []byte
 	plain   bool
 	secure  bool
 	name    string
@@ -101,6 +104,7 @@ const (
 	encZRLE        = 16
 	encCursor      = -239
 	encDesktopSize = -223
+	encExtSize     = -308
 	encLastRect    = -224
 	encQuality     = -32
 	encCompress    = -256
@@ -326,7 +330,7 @@ func (c *Conn) handshake(cfg *Config) error {
 		return err
 	}
 
-	encodings := []int32{encTight, encZRLE, encHextile, encCopyRect, encRRE, encRaw, encCursor, encDesktopSize, encLastRect,
+	encodings := []int32{encTight, encZRLE, encHextile, encCopyRect, encRRE, encRaw, encCursor, encDesktopSize, encExtSize, encLastRect,
 		encQuality + jpegQuality, encCompress + compressLevel}
 	msg := []byte{2, 0, 0, byte(len(encodings))}
 
@@ -426,6 +430,28 @@ func (c *Conn) SetClipboard(text string) error {
 	}
 
 	binary.BigEndian.PutUint32(msg[4:], uint32(len(msg)-8))
+
+	return c.send(msg)
+}
+
+// SetSize asks the server to change its desktop to the size; the answer arrives as a ResizeEvent.
+func (c *Conn) SetSize(width, height int) error {
+	c.mu.Lock()
+	screen := c.screen
+	c.mu.Unlock()
+
+	if screen == nil {
+		return ErrResize
+	}
+
+	if width < 1 || height < 1 || width > 0xFFFF || height > 0xFFFF {
+		return fmt.Errorf("%w: size %dx%d", ErrResize, width, height)
+	}
+
+	msg := []byte{251, 0, byte(width >> 8), byte(width), byte(height >> 8), byte(height), 1, 0}
+	msg = append(msg, screen[:4]...)
+	msg = append(msg, 0, 0, 0, 0, byte(width>>8), byte(width), byte(height>>8), byte(height))
+	msg = append(msg, screen[4:]...)
 
 	return c.send(msg)
 }

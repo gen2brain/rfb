@@ -1090,3 +1090,81 @@ func TestDialFallback(t *testing.T) {
 		t.Error("the plain login is reported as encrypted")
 	}
 }
+
+func TestSetSize(t *testing.T) {
+	s := &server{version: "RFB 003.008\n", types: []byte{secNone}, width: 40, height: 30}
+
+	c, err := connect(t, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.SetSize(100, 80); !errors.Is(err, ErrResize) {
+		t.Fatalf("before the server offered it: %v", err)
+	}
+
+	layout := func(reason, status, w, h int) []byte {
+		rect := append(rectHead(reason, status, w, h, encExtSize), 1, 0, 0, 0)
+		rect = append(rect, 0, 0, 0, 7, 0, 0, 0, 0)
+		rect = binary.BigEndian.AppendUint16(rect, uint16(w))
+		rect = binary.BigEndian.AppendUint16(rect, uint16(h))
+
+		return append(rect, 0, 0, 0, 9)
+	}
+
+	asked := make(chan []byte, 1)
+	offered := make(chan bool)
+
+	go func() {
+		defer func() { recover() }()
+
+		s.update(layout(0, 0, 40, 30), rawRect(picture(40, 30, 0), 40, 0, 0, 2, 2))
+		<-offered
+		asked <- s.read(24)
+		s.update(layout(1, 3, 5, 5))
+		s.update(layout(1, 0, 100, 80))
+		s.nc.Write([]byte{2})
+	}()
+
+	if _, ok := mustReceive(t, c).(UpdateEvent); !ok {
+		t.Fatal("the first layout of the same size made an event")
+	}
+
+	if err := c.SetSize(0, 80); !errors.Is(err, ErrResize) {
+		t.Errorf("empty size: %v", err)
+	}
+
+	if err := c.SetSize(100, 80); err != nil {
+		t.Fatal(err)
+	}
+
+	close(offered)
+
+	want := []byte{251, 0, 0, 100, 0, 80, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 100, 0, 80, 0, 0, 0, 9}
+	if got := <-asked; !bytes.Equal(got, want) {
+		t.Errorf("request %v, want %v", got, want)
+	}
+
+	if ev, ok := mustReceive(t, c).(ResizeEvent); !ok || ev.Width != 100 || ev.Height != 80 {
+		t.Fatalf("after the refusal and the change: %+v", ev)
+	}
+
+	if w, h := c.Size(); w != 100 || h != 80 {
+		t.Errorf("size %dx%d", w, h)
+	}
+
+	if _, ok := mustReceive(t, c).(BellEvent); !ok {
+		t.Error("no bell after the resize")
+	}
+}
+
+func mustReceive(t *testing.T, c *Conn) Event {
+	t.Helper()
+
+	ev, err := c.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return ev
+}

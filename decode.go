@@ -72,6 +72,39 @@ func (c *Conn) update() error {
 			c.pending = append(c.pending, ResizeEvent{Width: w, Height: h})
 
 			continue
+		case encExtSize:
+			flush()
+
+			if b, err = c.read(4); err != nil {
+				return err
+			}
+
+			if b, err = c.read(16 * int(b[0])); err != nil {
+				return err
+			}
+
+			screen := make([]byte, 8)
+			if len(b) >= 16 {
+				copy(screen, b[:4])
+				copy(screen[4:], b[12:16])
+			}
+
+			c.mu.Lock()
+			c.screen = screen
+			same := w == c.width && h == c.height
+			c.mu.Unlock()
+
+			if y != 0 || same {
+				continue
+			}
+
+			if err := c.resize(w, h); err != nil {
+				return err
+			}
+
+			c.pending = append(c.pending, ResizeEvent{Width: w, Height: h})
+
+			continue
 		case encCursor:
 			ev, err := c.cursor(x, y, w, h)
 			if err != nil {
