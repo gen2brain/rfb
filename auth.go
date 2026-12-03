@@ -191,6 +191,8 @@ func (c *Conn) authVeNCrypt(cfg *Config) error {
 			return fmt.Errorf("%w: %w", ErrTLS, err)
 		}
 
+		c.rearm()
+
 		c.nc = secure
 		c.r = bufio.NewReaderSize(secure, 64<<10)
 		c.secure = true
