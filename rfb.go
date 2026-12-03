@@ -86,6 +86,8 @@ type Conn struct {
 	rearm   func()
 	host    string
 	screen  []byte
+	rich    bool
+	clip    string
 	plain   bool
 	secure  bool
 	name    string
@@ -105,6 +107,7 @@ const (
 	encCursor      = -239
 	encDesktopSize = -223
 	encExtSize     = -308
+	encClipboard   = -1063131698
 	encLastRect    = -224
 	encQuality     = -32
 	encCompress    = -256
@@ -330,7 +333,7 @@ func (c *Conn) handshake(cfg *Config) error {
 		return err
 	}
 
-	encodings := []int32{encTight, encZRLE, encHextile, encCopyRect, encRRE, encRaw, encCursor, encDesktopSize, encExtSize, encLastRect,
+	encodings := []int32{encTight, encZRLE, encHextile, encCopyRect, encRRE, encRaw, encCursor, encDesktopSize, encExtSize, encClipboard, encLastRect,
 		encQuality + jpegQuality, encCompress + compressLevel}
 	msg := []byte{2, 0, 0, byte(len(encodings))}
 
@@ -419,6 +422,15 @@ func (c *Conn) Pointer(x, y int, buttons uint8) error {
 
 // SetClipboard gives the remote desktop the text to paste; characters outside Latin-1 become question marks.
 func (c *Conn) SetClipboard(text string) error {
+	c.mu.Lock()
+	c.clip = text
+	rich := c.rich
+	c.mu.Unlock()
+
+	if rich {
+		return c.clipboard(clipNotify|clipText, nil)
+	}
+
 	msg := []byte{6, 0, 0, 0, 0, 0, 0, 0}
 
 	for _, r := range text {
@@ -501,7 +513,21 @@ func (c *Conn) Receive() (Event, error) {
 			}
 
 			n := binary.BigEndian.Uint32(b[3:])
-			if n > 16<<20 {
+
+			if size := -int64(int32(n)); size > 0 {
+				ev, err := c.richClipboard(size)
+				if err != nil {
+					return nil, err
+				}
+
+				if ev != nil {
+					return ev, nil
+				}
+
+				continue
+			}
+
+			if n > clipLimit {
 				return nil, fmt.Errorf("%w: clipboard of %d bytes", ErrProtocol, n)
 			}
 

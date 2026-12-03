@@ -1168,3 +1168,135 @@ func mustReceive(t *testing.T, c *Conn) Event {
 
 	return ev
 }
+
+func TestRichClipboard(t *testing.T) {
+	s := &server{version: "RFB 003.008\n", types: []byte{secNone}, width: 8, height: 8}
+
+	c, err := connect(t, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	message := func(flags uint32, payload []byte) []byte {
+		msg := []byte{3, 0, 0, 0}
+		msg = binary.BigEndian.AppendUint32(msg, uint32(-int32(4+len(payload))))
+		msg = binary.BigEndian.AppendUint32(msg, flags)
+
+		return append(msg, payload...)
+	}
+
+	pack := func(text string) []byte {
+		var out bytes.Buffer
+
+		w := zlib.NewWriter(&out)
+		w.Write(binary.BigEndian.AppendUint32(nil, uint32(len(text))))
+		w.Write([]byte(text))
+		w.Close()
+
+		return out.Bytes()
+	}
+
+	receive := func() (uint32, []byte) {
+		head := s.read(8)
+		if head[0] != 6 {
+			panic("not a clipboard message")
+		}
+
+		body := s.read(int(-int32(binary.BigEndian.Uint32(head[4:]))))
+
+		return binary.BigEndian.Uint32(body), body[4:]
+	}
+
+	type sent struct {
+		flags uint32
+		body  []byte
+	}
+
+	if err := c.SetClipboard("café"); err != nil {
+		t.Fatal(err)
+	}
+
+	if legacy := s.read(12); !bytes.Equal(legacy, []byte{6, 0, 0, 0, 0, 0, 0, 4, 'c', 'a', 'f', 0xE9}) {
+		t.Fatalf("before the server offered it: %v", legacy)
+	}
+
+	got := make(chan sent, 8)
+	set := make(chan bool)
+
+	go func() {
+		defer func() { recover() }()
+
+		step := func(msg []byte) {
+			s.nc.Write(msg)
+
+			flags, body := receive()
+			got <- sent{flags, body}
+		}
+
+		step(message(clipCaps|clipText|clipRequest|clipNotify|clipProvide, []byte{0, 16, 0, 0}))
+		step(message(clipNotify|clipText, nil))
+		s.nc.Write(message(clipNotify, nil))
+		s.nc.Write(message(clipProvide|clipText, pack("héllo\r\nwörld\x00")))
+		step(message(clipPeek, nil))
+		<-set
+
+		flags, body := receive()
+		got <- sent{flags, body}
+
+		step(message(clipRequest|clipText, nil))
+		s.nc.Write(message(clipProvide|clipText, []byte("not zlib")))
+	}()
+
+	ev, ok := mustReceive(t, c).(ClipboardEvent)
+	if !ok || ev.Text != "héllo\nwörld" {
+		t.Fatalf("text from the server: %+v", ev)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := c.Receive()
+		done <- err
+	}()
+
+	if caps := <-got; caps.flags != clipCaps|clipText|clipRequest|clipPeek|clipNotify|clipProvide || len(caps.body) != 4 {
+		t.Errorf("capabilities %x %v", caps.flags, caps.body)
+	}
+
+	if request := <-got; request.flags != clipRequest|clipText {
+		t.Errorf("request %x", request.flags)
+	}
+
+	if peeked := <-got; peeked.flags != clipNotify|clipText {
+		t.Errorf("answer to the peek %x", peeked.flags)
+	}
+
+	if err := c.SetClipboard("čao\nx"); err != nil {
+		t.Fatal(err)
+	}
+
+	close(set)
+
+	if notify := <-got; notify.flags != clipNotify|clipText {
+		t.Errorf("notify %x", notify.flags)
+	}
+
+	provided := <-got
+	if provided.flags != clipProvide|clipText {
+		t.Fatalf("provide %x", provided.flags)
+	}
+
+	z, err := zlib.NewReader(bytes.NewReader(provided.body))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plain, _ := io.ReadAll(z)
+	if want := "čao\r\nx\x00"; len(plain) < 4 || string(plain[4:]) != want || binary.BigEndian.Uint32(plain) != uint32(len(want)) {
+		t.Errorf("provided %q", plain)
+	}
+
+	if err := <-done; !errors.Is(err, ErrProtocol) {
+		t.Errorf("a broken provide: %v", err)
+	}
+}

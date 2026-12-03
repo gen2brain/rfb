@@ -21,6 +21,7 @@ func main() {
 	pass := flag.String("pass", "", "password")
 	shot := flag.String("screenshot", "", "save the desktop to this PNG")
 	wait := flag.Duration("wait", 5*time.Second, "how long to receive updates")
+	copied := flag.String("copy", "", "text to put on the remote clipboard one second after connecting")
 	insecure := flag.Bool("insecure", false, "accept any certificate of an encrypted login and print its fingerprint")
 	flag.Parse()
 
@@ -54,6 +55,10 @@ func main() {
 
 	time.AfterFunc(*wait, func() { c.Close() })
 
+	if *copied != "" {
+		time.AfterFunc(time.Second, func() { c.SetClipboard(*copied) })
+	}
+
 	updates, rects, pixels := 0, 0, 0
 
 	for {
@@ -77,7 +82,7 @@ func main() {
 		case rfb.BellEvent:
 			fmt.Println("bell")
 		case rfb.ClipboardEvent:
-			fmt.Printf("clipboard: %d characters\n", len(ev.Text))
+			fmt.Printf("clipboard: %q\n", ev.Text)
 		}
 	}
 
