@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"image"
-	"image/draw"
-	"image/jpeg"
 	"io"
+
+	"github.com/gen2brain/jpegn"
 )
 
 const (
@@ -242,17 +242,15 @@ func (c *Conn) tightJPEG(x, y, w, h int) error {
 		return err
 	}
 
-	img, err := jpeg.Decode(bytes.NewReader(data))
+	img, err := jpegn.Decode(bytes.NewReader(data), &jpegn.Options{ToRGBA: true})
 	if err != nil {
 		return fmt.Errorf("%w: JPEG: %v", ErrProtocol, err)
 	}
 
-	if img.Bounds().Dx() != w || img.Bounds().Dy() != h {
+	rgba, ok := img.(*image.RGBA)
+	if !ok || rgba.Rect.Dx() != w || rgba.Rect.Dy() != h {
 		return fmt.Errorf("%w: JPEG of %dx%d for a %dx%d rectangle", ErrProtocol, img.Bounds().Dx(), img.Bounds().Dy(), w, h)
 	}
-
-	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
 
 	for j := 0; j < h; j++ {
 		dst := c.row(x, y+j, w)
