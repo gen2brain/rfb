@@ -1,0 +1,661 @@
+package rfb
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"crypto/aes"
+	"crypto/des"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"image"
+	"io"
+	"math/big"
+	"math/bits"
+	mrand "math/rand/v2"
+	"net"
+	"testing"
+	"time"
+)
+
+type server struct {
+	t        *testing.T
+	nc       net.Conn
+	version  string
+	types    []byte
+	user     string
+	password string
+	width    int
+	height   int
+	zw       *zlib.Writer
+	zbuf     bytes.Buffer
+}
+
+func (s *server) read(n int) []byte {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(s.nc, b); err != nil {
+		panic(err)
+	}
+
+	return b
+}
+
+func (s *server) handshake() bool {
+	s.nc.Write([]byte(s.version))
+	s.read(12)
+
+	old := s.version == "RFB 003.003\n"
+	kind := s.types[0]
+
+	if old {
+		s.nc.Write([]byte{0, 0, 0, kind})
+	} else {
+		s.nc.Write(append([]byte{byte(len(s.types))}, s.types...))
+		kind = s.read(1)[0]
+	}
+
+	ok := true
+
+	switch kind {
+	case secVNC:
+		challenge := make([]byte, 16)
+		rand.Read(challenge)
+		s.nc.Write(challenge)
+
+		var key [8]byte
+		for i := 0; i < 8 && i < len(s.password); i++ {
+			key[i] = bits.Reverse8(s.password[i])
+		}
+
+		block, _ := des.NewCipher(key[:])
+		want := make([]byte, 16)
+		block.Encrypt(want, challenge)
+		block.Encrypt(want[8:], challenge[8:])
+
+		ok = bytes.Equal(s.read(16), want)
+	case secApple:
+		prime, _ := rand.Prime(rand.Reader, 512)
+		private, _ := rand.Int(rand.Reader, prime)
+		generator := big.NewInt(2)
+		public := new(big.Int).Exp(generator, private, prime).FillBytes(make([]byte, 64))
+
+		s.nc.Write(append(append([]byte{0, 2, 0, 64}, prime.FillBytes(make([]byte, 64))...), public...))
+
+		in := s.read(128 + 64)
+		shared := new(big.Int).Exp(new(big.Int).SetBytes(in[128:]), private, prime).FillBytes(make([]byte, 64))
+		key := md5.Sum(shared)
+		block, _ := aes.NewCipher(key[:])
+
+		plain := make([]byte, 128)
+		for i := 0; i < 128; i += 16 {
+			block.Decrypt(plain[i:], in[i:])
+		}
+
+		user, _, _ := bytes.Cut(plain[:64], []byte{0})
+		pass, _, _ := bytes.Cut(plain[64:], []byte{0})
+		ok = string(user) == s.user && string(pass) == s.password
+	}
+
+	if kind != secNone || !old && s.version != "RFB 003.007\n" {
+		if !ok {
+			s.nc.Write([]byte{0, 0, 0, 1})
+
+			if !old && s.version != "RFB 003.007\n" {
+				s.nc.Write(append([]byte{0, 0, 0, 5}, "wrong"...))
+			}
+
+			return false
+		}
+
+		s.nc.Write([]byte{0, 0, 0, 0})
+	}
+
+	s.read(1)
+
+	init := make([]byte, 24)
+	binary.BigEndian.PutUint16(init, uint16(s.width))
+	binary.BigEndian.PutUint16(init[2:], uint16(s.height))
+	init[4], init[5], init[7] = 32, 24, 1
+	binary.BigEndian.PutUint32(init[20:], 4)
+	s.nc.Write(append(init, "test"...))
+
+	if msg := s.read(20); msg[0] != 0 || msg[4] != 32 || msg[14] != 16 || msg[15] != 8 || msg[16] != 0 {
+		s.t.Errorf("pixel format %v", msg)
+	}
+
+	head := s.read(4)
+	s.read(4 * int(binary.BigEndian.Uint16(head[2:])))
+
+	if msg := s.read(10); msg[0] != 3 || msg[1] != 0 {
+		s.t.Errorf("first request %v", msg)
+	}
+
+	return true
+}
+
+func rectHead(x, y, w, h int, encoding int32) []byte {
+	b := make([]byte, 12)
+	binary.BigEndian.PutUint16(b, uint16(x))
+	binary.BigEndian.PutUint16(b[2:], uint16(y))
+	binary.BigEndian.PutUint16(b[4:], uint16(w))
+	binary.BigEndian.PutUint16(b[6:], uint16(h))
+	binary.BigEndian.PutUint32(b[8:], uint32(encoding))
+
+	return b
+}
+
+func (s *server) update(rects ...[]byte) {
+	msg := []byte{0, 0, 0, byte(len(rects))}
+	if len(rects) > 1 && bytes.Equal(rects[len(rects)-1][8:12], rectHead(0, 0, 0, 0, encLastRect)[8:]) {
+		msg[3] = 255
+	}
+
+	for _, r := range rects {
+		msg = append(msg, r...)
+	}
+
+	s.nc.Write(msg)
+
+	if req := s.read(10); req[0] != 3 || req[1] != 1 {
+		s.t.Errorf("request after an update: %v", req)
+	}
+}
+
+func pixel(img []byte, width, x, y int) []byte {
+	return img[(y*width+x)*4 : (y*width+x)*4+4]
+}
+
+func rawRect(img []byte, width, x, y, w, h int) []byte {
+	out := rectHead(x, y, w, h, encRaw)
+	for j := 0; j < h; j++ {
+		out = append(out, img[((y+j)*width+x)*4:((y+j)*width+x+w)*4]...)
+	}
+
+	return out
+}
+
+func hextileRect(img []byte, width, x, y, w, h int, mode int) []byte {
+	out := rectHead(x, y, w, h, encHextile)
+
+	for ty := 0; ty < h; ty += 16 {
+		for tx := 0; tx < w; tx += 16 {
+			tw, th := min(16, w-tx), min(16, h-ty)
+
+			if mode == 0 {
+				out = append(out, 1)
+				for j := 0; j < th; j++ {
+					out = append(out, img[((y+ty+j)*width+x+tx)*4:((y+ty+j)*width+x+tx+tw)*4]...)
+				}
+
+				continue
+			}
+
+			background := pixel(img, width, x+tx, y+ty)
+
+			var subs []byte
+
+			count := 0
+
+			for j := 0; j < th; j++ {
+				for i := 0; i < tw; i++ {
+					if p := pixel(img, width, x+tx+i, y+ty+j); !bytes.Equal(p[:3], background[:3]) {
+						subs = append(subs, p...)
+						subs = append(subs, byte(i<<4|j), 0)
+						count++
+					}
+				}
+			}
+
+			if count > 255 {
+				panic("too many subrectangles")
+			}
+
+			out = append(out, 2|8|16)
+			out = append(out, background...)
+			out = append(out, byte(count))
+			out = append(out, subs...)
+		}
+	}
+
+	return out
+}
+
+func rreRect(img []byte, width, x, y, w, h int) []byte {
+	out := rectHead(x, y, w, h, encRRE)
+	background := pixel(img, width, x, y)
+
+	var subs []byte
+
+	count := 0
+
+	for j := 0; j < h; j++ {
+		for i := 0; i < w; i++ {
+			if p := pixel(img, width, x+i, y+j); !bytes.Equal(p[:3], background[:3]) {
+				subs = append(subs, p...)
+				subs = binary.BigEndian.AppendUint16(subs, uint16(i))
+				subs = binary.BigEndian.AppendUint16(subs, uint16(j))
+				subs = append(subs, 0, 1, 0, 1)
+				count++
+			}
+		}
+	}
+
+	out = binary.BigEndian.AppendUint32(out, uint32(count))
+	out = append(out, background...)
+
+	return append(out, subs...)
+}
+
+func runLength(out []byte, n int) []byte {
+	n--
+
+	for n >= 255 {
+		out = append(out, 255)
+		n -= 255
+	}
+
+	return append(out, byte(n))
+}
+
+func (s *server) zrleRect(img []byte, width, x, y, w, h int, mode int) []byte {
+	if s.zw == nil {
+		s.zw = zlib.NewWriter(&s.zbuf)
+	}
+
+	var plain []byte
+
+	for ty := 0; ty < h; ty += 64 {
+		for tx := 0; tx < w; tx += 64 {
+			tw, th := min(64, w-tx), min(64, h-ty)
+
+			var (
+				pixels  [][]byte
+				palette [][]byte
+				indexes []int
+			)
+
+			for j := 0; j < th; j++ {
+				for i := 0; i < tw; i++ {
+					p := pixel(img, width, x+tx+i, y+ty+j)[:3]
+					pixels = append(pixels, p)
+
+					found := -1
+
+					for k, q := range palette {
+						if bytes.Equal(p, q) {
+							found = k
+						}
+					}
+
+					if found < 0 {
+						found = len(palette)
+						palette = append(palette, p)
+					}
+
+					indexes = append(indexes, found)
+				}
+			}
+
+			switch {
+			case mode == 1 && len(palette) == 1:
+				plain = append(plain, 1)
+				plain = append(plain, palette[0]...)
+			case mode == 1 && len(palette) <= 16:
+				depth := 4
+
+				switch {
+				case len(palette) == 2:
+					depth = 1
+				case len(palette) <= 4:
+					depth = 2
+				}
+
+				plain = append(plain, byte(len(palette)))
+				for _, p := range palette {
+					plain = append(plain, p...)
+				}
+
+				for j := 0; j < th; j++ {
+					row := make([]byte, (tw*depth+7)/8)
+					for i := 0; i < tw; i++ {
+						row[i*depth/8] |= byte(indexes[j*tw+i]) << (8 - depth - i*depth%8)
+					}
+
+					plain = append(plain, row...)
+				}
+			case mode == 2:
+				plain = append(plain, 128)
+
+				for i := 0; i < len(pixels); {
+					run := 1
+					for i+run < len(pixels) && bytes.Equal(pixels[i], pixels[i+run]) {
+						run++
+					}
+
+					plain = append(plain, pixels[i]...)
+					plain = runLength(plain, run)
+					i += run
+				}
+			case mode == 3 && len(palette) >= 2 && len(palette) <= 127:
+				plain = append(plain, byte(128+len(palette)))
+				for _, p := range palette {
+					plain = append(plain, p...)
+				}
+
+				for i := 0; i < len(indexes); {
+					run := 1
+					for i+run < len(indexes) && indexes[i] == indexes[i+run] {
+						run++
+					}
+
+					if run == 1 {
+						plain = append(plain, byte(indexes[i]))
+					} else {
+						plain = append(plain, byte(indexes[i])|128)
+						plain = runLength(plain, run)
+					}
+
+					i += run
+				}
+			default:
+				plain = append(plain, 0)
+				for _, p := range pixels {
+					plain = append(plain, p...)
+				}
+			}
+		}
+	}
+
+	s.zbuf.Reset()
+	s.zw.Write(plain)
+	s.zw.Flush()
+
+	out := rectHead(x, y, w, h, encZRLE)
+	out = binary.BigEndian.AppendUint32(out, uint32(s.zbuf.Len()))
+
+	return append(out, s.zbuf.Bytes()...)
+}
+
+func picture(width, height, colors int) []byte {
+	rng := mrand.New(mrand.NewPCG(uint64(colors), 7))
+	palette := make([][3]byte, colors)
+
+	for i := range palette {
+		palette[i] = [3]byte{byte(rng.Uint32()), byte(rng.Uint32()), byte(rng.Uint32())}
+	}
+
+	img := make([]byte, width*height*4)
+
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			var p [3]byte
+
+			switch {
+			case colors == 0:
+				p = [3]byte{byte(rng.Uint32()), byte(rng.Uint32()), byte(rng.Uint32())}
+			case rng.IntN(4) == 0:
+				p = palette[rng.IntN(colors)]
+			default:
+				p = palette[(x/37+y/23)%colors]
+			}
+
+			copy(img[(y*width+x)*4:], p[:])
+		}
+	}
+
+	return img
+}
+
+func connect(t *testing.T, s *server, cfg *Config) (*Conn, error) {
+	t.Helper()
+
+	client, remote := net.Pipe()
+	s.t, s.nc = t, remote
+
+	ready := make(chan bool, 1)
+
+	go func() {
+		defer func() {
+			if recover() != nil {
+				ready <- false
+			}
+		}()
+
+		ready <- s.handshake()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, err := NewConn(ctx, client, cfg)
+	if err != nil {
+		client.Close()
+		<-ready
+
+		return nil, err
+	}
+
+	if !<-ready {
+		t.Fatal("the server did not finish the handshake")
+	}
+
+	t.Cleanup(func() { c.Close() })
+
+	return c, nil
+}
+
+func same(t *testing.T, c *Conn, want []byte, what string) {
+	t.Helper()
+
+	c.Frame(func(pix []byte, width, height int) {
+		for i := 0; i < len(want); i += 4 {
+			if !bytes.Equal(pix[i:i+3], want[i:i+3]) {
+				t.Fatalf("%s: pixel %d,%d is %v, want %v", what, i/4%width, i/4/width, pix[i:i+3], want[i:i+3])
+			}
+		}
+	})
+}
+
+func TestHandshake(t *testing.T) {
+	secret := func() (string, error) { return "sesame12", nil }
+
+	for _, tc := range []struct {
+		name    string
+		server  server
+		cfg     Config
+		failure error
+	}{
+		{"3.8 none", server{version: "RFB 003.008\n", types: []byte{secNone}}, Config{}, nil},
+		{"3.7 none", server{version: "RFB 003.007\n", types: []byte{secNone}}, Config{}, nil},
+		{"3.3 none", server{version: "RFB 003.003\n", types: []byte{secNone}}, Config{}, nil},
+		{"3.3 password", server{version: "RFB 003.003\n", types: []byte{secVNC}, password: "sesame12"}, Config{Password: secret}, nil},
+		{"3.8 password", server{version: "RFB 003.008\n", types: []byte{secVNC}, password: "sesame12"}, Config{Password: secret}, nil},
+		{"wrong password", server{version: "RFB 003.008\n", types: []byte{secVNC}, password: "other"}, Config{Password: secret}, ErrAuth},
+		{"no password given", server{version: "RFB 003.008\n", types: []byte{secVNC}, password: "x"}, Config{}, ErrAuth},
+		{"apple", server{version: "RFB 003.889\n", types: []byte{secApple, 35}, user: "ana", password: "sesame12"}, Config{User: "ana", Password: secret}, nil},
+		{"apple wrong user", server{version: "RFB 003.889\n", types: []byte{secApple}, user: "ana", password: "sesame12"}, Config{User: "bob", Password: secret}, ErrAuth},
+		{"apple before password", server{version: "RFB 003.889\n", types: []byte{secVNC, secApple}, user: "ana", password: "sesame12"}, Config{User: "ana", Password: secret}, nil},
+		{"unknown types", server{version: "RFB 003.008\n", types: []byte{19, 5}}, Config{}, ErrSecurity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.server.width, tc.server.height = 40, 30
+
+			c, err := connect(t, &tc.server, &tc.cfg)
+			if !errors.Is(err, tc.failure) {
+				t.Fatalf("error %v, want %v", err, tc.failure)
+			}
+
+			if err != nil {
+				return
+			}
+
+			if w, h := c.Size(); w != 40 || h != 30 || c.Name() != "test" {
+				t.Errorf("desktop %dx%d %q", w, h, c.Name())
+			}
+		})
+	}
+
+	client, remote := net.Pipe()
+	go remote.Write([]byte("HTTP/1.1 400\n"))
+
+	if _, err := NewConn(context.Background(), client, nil); !errors.Is(err, ErrProtocol) {
+		t.Errorf("not a VNC server: %v", err)
+	}
+}
+
+func TestEncodings(t *testing.T) {
+	const width, height = 150, 100
+
+	s := &server{version: "RFB 003.008\n", types: []byte{secNone}, width: width, height: height}
+
+	c, err := connect(t, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noise := picture(width, height, 0)
+
+	steps := []struct {
+		name string
+		img  []byte
+		rect func(img []byte) []byte
+	}{
+		{"raw", noise, func(img []byte) []byte { return rawRect(img, width, 0, 0, width, height) }},
+		{"hextile raw", picture(width, height, 0), func(img []byte) []byte { return hextileRect(img, width, 0, 0, width, height, 0) }},
+		{"hextile rectangles", picture(width, height, 3), func(img []byte) []byte { return hextileRect(img, width, 0, 0, width, height, 1) }},
+		{"rre", picture(width, height, 5), func(img []byte) []byte { return rreRect(img, width, 0, 0, width, height) }},
+		{"zrle raw", picture(width, height, 0), func(img []byte) []byte { return s.zrleRect(img, width, 0, 0, width, height, 0) }},
+		{"zrle solid", picture(width, height, 1), func(img []byte) []byte { return s.zrleRect(img, width, 0, 0, width, height, 1) }},
+		{"zrle 2 colors", picture(width, height, 2), func(img []byte) []byte { return s.zrleRect(img, width, 0, 0, width, height, 1) }},
+		{"zrle 4 colors", picture(width, height, 4), func(img []byte) []byte { return s.zrleRect(img, width, 0, 0, width, height, 1) }},
+		{"zrle 16 colors", picture(width, height, 16), func(img []byte) []byte { return s.zrleRect(img, width, 0, 0, width, height, 1) }},
+		{"zrle runs", picture(width, height, 9), func(img []byte) []byte { return s.zrleRect(img, width, 0, 0, width, height, 2) }},
+		{"zrle palette runs", picture(width, height, 100), func(img []byte) []byte { return s.zrleRect(img, width, 0, 0, width, height, 3) }},
+	}
+
+	go func() {
+		defer func() { recover() }()
+
+		for _, step := range steps {
+			s.update(step.rect(step.img))
+		}
+
+		s.update(rawRect(noise, width, 0, 0, width, height))
+
+		copyRect := rectHead(20, 30, 100, 50, encCopyRect)
+		s.update(append(copyRect, 0, 40, 0, 10), rectHead(0, 0, 0, 0, encLastRect))
+
+		copyRect = rectHead(40, 10, 100, 50, encCopyRect)
+		s.update(append(copyRect, 0, 20, 0, 30))
+
+		cursor := append(rectHead(1, 2, 9, 2, encCursor), bytes.Repeat([]byte{1, 2, 3, 0}, 18)...)
+		s.update(append(cursor, 0x80, 0x80, 0x00, 0x80), rectHead(0, 0, 60, 20, encDesktopSize))
+		s.nc.Write([]byte{2})
+		s.nc.Write(append([]byte{3, 0, 0, 0, 0, 0, 0, 3}, 'a', 0xE9, 'z'))
+		s.nc.Write([]byte{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+		s.nc.Write(append(rectHead(0, 0, 0, 0, 0)[:0], 0, 0, 0, 1))
+		s.nc.Write(rectHead(50, 0, 20, 20, encRaw))
+	}()
+
+	next := func() Event {
+		t.Helper()
+
+		ev, err := c.Receive()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return ev
+	}
+
+	for _, step := range steps {
+		ev, ok := next().(UpdateEvent)
+		if !ok || len(ev.Rects) != 1 || ev.Rects[0] != image.Rect(0, 0, width, height) {
+			t.Fatalf("%s: event %+v", step.name, ev)
+		}
+
+		same(t, c, step.img, step.name)
+	}
+
+	next()
+
+	moved := bytes.Clone(noise)
+	for j := 0; j < 50; j++ {
+		copy(moved[((30+j)*width+20)*4:((30+j)*width+120)*4], noise[((10+j)*width+40)*4:((10+j)*width+140)*4])
+	}
+
+	if ev, ok := next().(UpdateEvent); !ok || len(ev.Rects) != 1 {
+		t.Fatalf("copy with a last rectangle: %+v", ev)
+	}
+
+	same(t, c, moved, "copy up")
+
+	again := bytes.Clone(moved)
+	for j := 49; j >= 0; j-- {
+		copy(again[((10+j)*width+40)*4:((10+j)*width+140)*4], moved[((30+j)*width+20)*4:((30+j)*width+120)*4])
+	}
+
+	next()
+	same(t, c, again, "overlapping copy down")
+
+	cursor, ok := next().(CursorEvent)
+	if !ok || cursor.HotX != 1 || cursor.HotY != 2 || cursor.Width != 9 || cursor.Pix[3] != 255 || cursor.Pix[7] != 0 ||
+		cursor.Pix[8*4+3] != 255 || cursor.Pix[9*4+3] != 0 || cursor.Pix[17*4+3] != 255 {
+		t.Fatalf("cursor: %+v", cursor)
+	}
+
+	if ev, ok := next().(ResizeEvent); !ok || ev.Width != 60 || ev.Height != 20 {
+		t.Fatalf("resize: %+v", ev)
+	}
+
+	if w, h := c.Size(); w != 60 || h != 20 {
+		t.Errorf("size after the resize: %dx%d", w, h)
+	}
+
+	if _, ok := next().(BellEvent); !ok {
+		t.Error("no bell")
+	}
+
+	if ev, ok := next().(ClipboardEvent); !ok || ev.Text != "aéz" {
+		t.Errorf("clipboard: %+v", ev)
+	}
+
+	if _, err := c.Receive(); !errors.Is(err, ErrProtocol) {
+		t.Errorf("rectangle outside the desktop: %v", err)
+	}
+}
+
+func TestInput(t *testing.T) {
+	s := &server{version: "RFB 003.008\n", types: []byte{secNone}, width: 8, height: 8}
+
+	c, err := connect(t, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(chan []byte, 1)
+
+	go func() {
+		defer func() { recover() }()
+
+		got <- append(append(append(s.read(8), s.read(6)...), s.read(11)...), s.read(10)...)
+	}()
+
+	c.Key(0xFF0D, true)
+	c.Pointer(300, -5, 5)
+	c.SetClipboard("é€!")
+	c.Refresh()
+
+	want := []byte{4, 1, 0, 0, 0, 0, 0xFF, 0x0D, 5, 5, 1, 44, 0, 0, 6, 0, 0, 0, 0, 0, 0, 3, 0xE9, '?', '!', 3, 0, 0, 0, 0, 0, 0, 8, 0, 8}
+
+	select {
+	case b := <-got:
+		if !bytes.Equal(b, want) {
+			t.Errorf("sent %v, want %v", b, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the messages did not arrive")
+	}
+}
