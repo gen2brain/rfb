@@ -76,6 +76,7 @@ type Conn struct {
 	height int
 
 	pending []Event
+	rearm   func()
 	name    string
 	version int
 	zrle    *inflater
@@ -141,12 +142,20 @@ func NewConn(ctx context.Context, nc net.Conn, cfg *Config) (*Conn, error) {
 
 	c := &Conn{nc: nc, r: bufio.NewReaderSize(nc, 64<<10)}
 
-	deadline := time.Now().Add(handshakeTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
+	c.rearm = func() {
+		deadline := time.Now().Add(handshakeTimeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+
+		if ctx.Err() != nil {
+			deadline = time.Now()
+		}
+
+		nc.SetDeadline(deadline)
 	}
 
-	nc.SetDeadline(deadline)
+	c.rearm()
 
 	stop := context.AfterFunc(ctx, func() { nc.SetDeadline(time.Now()) })
 	defer stop()

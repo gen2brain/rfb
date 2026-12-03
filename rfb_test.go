@@ -732,6 +732,29 @@ func TestHandshake(t *testing.T) {
 	}
 }
 
+func TestSlowPassword(t *testing.T) {
+	s := &server{version: "RFB 003.008\n", types: []byte{secVNC}, password: "sesame12", width: 8, height: 8}
+	client, remote := net.Pipe()
+	s.t, s.nc = t, remote
+
+	go func() {
+		defer func() { recover() }()
+
+		s.handshake()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	if _, err := NewConn(ctx, client, &Config{Password: func() (string, error) {
+		time.Sleep(600 * time.Millisecond)
+
+		return "sesame12", nil
+	}}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a context that ended while the password was typed: %v", err)
+	}
+}
+
 func TestEncodings(t *testing.T) {
 	const width, height = 150, 100
 

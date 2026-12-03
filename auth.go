@@ -66,12 +66,15 @@ func (c *Conn) security(cfg *Config) (byte, error) {
 	return 0, fmt.Errorf("%w: the server offers %v", ErrSecurity, offered)
 }
 
-func password(cfg *Config) (string, error) {
+func (c *Conn) password(cfg *Config) (string, error) {
 	if cfg.Password == nil {
 		return "", fmt.Errorf("%w: the server asks for a password", ErrAuth)
 	}
 
-	return cfg.Password()
+	secret, err := cfg.Password()
+	c.rearm()
+
+	return secret, err
 }
 
 func (c *Conn) authenticate(kind byte, cfg *Config) error {
@@ -93,7 +96,7 @@ func (c *Conn) authVNC(cfg *Config) error {
 
 	challenge := slices.Clone(b)
 
-	secret, err := password(cfg)
+	secret, err := c.password(cfg)
 	if err != nil {
 		return err
 	}
@@ -138,7 +141,7 @@ func (c *Conn) authApple(cfg *Config) error {
 		return fmt.Errorf("%w: empty prime", ErrProtocol)
 	}
 
-	secret, err := password(cfg)
+	secret, err := c.password(cfg)
 	if err != nil {
 		return err
 	}
