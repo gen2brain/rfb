@@ -6,8 +6,13 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/des"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
 	"image"
@@ -28,6 +33,8 @@ type server struct {
 	types    []byte
 	user     string
 	password string
+	subs     []uint32
+	cert     *tls.Certificate
 	width    int
 	height   int
 	zw       *zlib.Writer
@@ -43,6 +50,50 @@ func (s *server) read(n int) []byte {
 	}
 
 	return b
+}
+
+func (s *server) challenge() bool {
+	challenge := make([]byte, 16)
+	rand.Read(challenge)
+	s.nc.Write(challenge)
+
+	var key [8]byte
+	for i := 0; i < 8 && i < len(s.password); i++ {
+		key[i] = bits.Reverse8(s.password[i])
+	}
+
+	block, _ := des.NewCipher(key[:])
+	want := make([]byte, 16)
+	block.Encrypt(want, challenge)
+	block.Encrypt(want[8:], challenge[8:])
+
+	return bytes.Equal(s.read(16), want)
+}
+
+func certificate(t *testing.T, host string) (*tls.Certificate, *x509.CertPool) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: host}, DNSNames: []string{host},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, IsCA: true, BasicConstraintsValid: true,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaf, _ := x509.ParseCertificate(der)
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, pool
 }
 
 func (s *server) handshake() bool {
@@ -63,21 +114,43 @@ func (s *server) handshake() bool {
 
 	switch kind {
 	case secVNC:
-		challenge := make([]byte, 16)
-		rand.Read(challenge)
-		s.nc.Write(challenge)
+		ok = s.challenge()
+	case secVeNCrypt:
+		s.nc.Write([]byte{0, 2})
 
-		var key [8]byte
-		for i := 0; i < 8 && i < len(s.password); i++ {
-			key[i] = bits.Reverse8(s.password[i])
+		if v := s.read(2); v[0] != 0 || v[1] != 2 {
+			s.t.Errorf("VeNCrypt version %v", v)
 		}
 
-		block, _ := des.NewCipher(key[:])
-		want := make([]byte, 16)
-		block.Encrypt(want, challenge)
-		block.Encrypt(want[8:], challenge[8:])
+		list := []byte{0, byte(len(s.subs))}
+		for _, sub := range s.subs {
+			list = binary.BigEndian.AppendUint32(list, sub)
+		}
 
-		ok = bytes.Equal(s.read(16), want)
+		s.nc.Write(list)
+
+		sub := binary.BigEndian.Uint32(s.read(4))
+
+		if sub >= subX509None {
+			s.nc.Write([]byte{1})
+
+			secure := tls.Server(s.nc, &tls.Config{Certificates: []tls.Certificate{*s.cert}})
+			if err := secure.Handshake(); err != nil {
+				return false
+			}
+
+			s.nc = secure
+		}
+
+		switch sub {
+		case secVNC, subX509VNC:
+			ok = s.challenge()
+		case subPlain, subX509Plain:
+			head := s.read(8)
+			user := string(s.read(int(binary.BigEndian.Uint32(head))))
+			pass := string(s.read(int(binary.BigEndian.Uint32(head[4:]))))
+			ok = user == s.user && pass == s.password
+		}
 	case secApple:
 		prime, _ := rand.Prime(rand.Reader, 512)
 		private, _ := rand.Int(rand.Reader, prime)
@@ -638,7 +711,25 @@ func picture(width, height, colors int) []byte {
 func connect(t *testing.T, s *server, cfg *Config) (*Conn, error) {
 	t.Helper()
 
-	client, remote := net.Pipe()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer listener.Close()
+
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { remote.Close() })
+
 	s.t, s.nc = t, remote
 
 	ready := make(chan bool, 1)
@@ -687,6 +778,8 @@ func same(t *testing.T, c *Conn, want []byte, what string) {
 
 func TestHandshake(t *testing.T) {
 	secret := func() (string, error) { return "sesame12", nil }
+	cert, pool := certificate(t, "vnc.test")
+	trusted := &tls.Config{ServerName: "vnc.test", RootCAs: pool}
 
 	for _, tc := range []struct {
 		name    string
@@ -704,10 +797,19 @@ func TestHandshake(t *testing.T) {
 		{"apple", server{version: "RFB 003.889\n", types: []byte{secApple, 35}, user: "ana", password: "sesame12"}, Config{User: "ana", Password: secret}, nil},
 		{"apple wrong user", server{version: "RFB 003.889\n", types: []byte{secApple}, user: "ana", password: "sesame12"}, Config{User: "bob", Password: secret}, ErrAuth},
 		{"apple before password", server{version: "RFB 003.889\n", types: []byte{secVNC, secApple}, user: "ana", password: "sesame12"}, Config{User: "ana", Password: secret}, nil},
-		{"unknown types", server{version: "RFB 003.008\n", types: []byte{19, 5}}, Config{}, ErrSecurity},
+		{"unknown types", server{version: "RFB 003.008\n", types: []byte{21, 5}}, Config{}, ErrSecurity},
+		{"tls password", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt, secVNC}, subs: []uint32{258, subX509VNC}, password: "sesame12"}, Config{Password: secret, TLS: trusted}, nil},
+		{"tls account", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subX509VNC, subX509Plain}, user: "ana", password: "sesame12"}, Config{User: "ana", Password: secret, TLS: trusted}, nil},
+		{"tls wrong account", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subX509Plain}, user: "ana", password: "other"}, Config{User: "ana", Password: secret, TLS: trusted}, ErrAuth},
+		{"tls no login", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subX509None}}, Config{TLS: trusted}, nil},
+		{"tls unknown certificate", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subX509None}}, Config{TLS: &tls.Config{ServerName: "vnc.test"}}, ErrTLS},
+		{"tls other name", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subX509None}}, Config{TLS: &tls.Config{ServerName: "other.test", RootCAs: trusted.RootCAs}}, ErrTLS},
+		{"anonymous tls only", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{257, 258, 259}}, Config{Password: secret}, ErrSecurity},
+		{"plain inside", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{secVNC}, password: "sesame12"}, Config{Password: secret}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.server.width, tc.server.height = 40, 30
+			tc.server.cert = cert
 
 			c, err := connect(t, &tc.server, &tc.cfg)
 			if !errors.Is(err, tc.failure) {
@@ -720,6 +822,10 @@ func TestHandshake(t *testing.T) {
 
 			if w, h := c.Size(); w != 40 || h != 30 || c.Name() != "test" {
 				t.Errorf("desktop %dx%d %q", w, h, c.Name())
+			}
+
+			if want := len(tc.server.subs) > 0 && tc.server.subs[0] != secVNC; c.Secure() != want {
+				t.Errorf("secure %v, want %v", c.Secure(), want)
 			}
 		})
 	}
@@ -907,5 +1013,80 @@ func TestInput(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the messages did not arrive")
+	}
+}
+
+func TestDialFallback(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer listener.Close()
+
+	kinds := make(chan byte, 2)
+
+	go func() {
+		for {
+			nc, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			go func() {
+				defer nc.Close()
+				defer func() { recover() }()
+
+				s := &server{t: t, nc: nc, version: "RFB 003.008\n", password: "sesame12", width: 8, height: 8}
+				nc.Write([]byte(s.version))
+				s.read(12)
+				nc.Write([]byte{2, secVeNCrypt, secVNC})
+
+				kind := s.read(1)[0]
+				kinds <- kind
+
+				if kind == secVeNCrypt {
+					nc.Write([]byte{0, 2})
+					s.read(2)
+					nc.Write([]byte{0, 1, 0, 0, 1, 2})
+					s.read(4)
+
+					return
+				}
+
+				if !s.challenge() {
+					nc.Write([]byte{0, 0, 0, 1})
+
+					return
+				}
+
+				nc.Write([]byte{0, 0, 0, 0})
+				s.read(1)
+
+				init := make([]byte, 24)
+				binary.BigEndian.PutUint16(init, 8)
+				binary.BigEndian.PutUint16(init[2:], 8)
+				nc.Write(init)
+				io.Copy(io.Discard, nc)
+			}()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, err := Dial(ctx, listener.Addr().String(), &Config{Password: func() (string, error) { return "sesame12", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer c.Close()
+
+	if first, second := <-kinds, <-kinds; first != secVeNCrypt || second != secVNC {
+		t.Errorf("chose %d then %d", first, second)
+	}
+
+	if c.Secure() {
+		t.Error("the plain login is reported as encrypted")
 	}
 }

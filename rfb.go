@@ -4,6 +4,7 @@ package rfb
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,6 +20,8 @@ var (
 	ErrAuth = errors.New("rfb: authentication failed")
 	// ErrSecurity is returned when the server offers no security type the client can use.
 	ErrSecurity = errors.New("rfb: no usable security type")
+	// ErrTLS is returned when the encrypted channel cannot be set up, for example for a certificate that is not trusted.
+	ErrTLS = errors.New("rfb: TLS failed")
 	// ErrProtocol is returned when the server sends something the protocol does not allow.
 	ErrProtocol = errors.New("rfb: protocol error")
 )
@@ -29,6 +32,8 @@ type Config struct {
 	User string
 	// Password returns the password when the server asks for one.
 	Password func() (string, error)
+	// TLS configures the encrypted logins (VeNCrypt with certificates); nil checks the certificate against the system roots.
+	TLS *tls.Config
 	// Exclusive asks the server to disconnect other viewers.
 	Exclusive bool
 	// Dial replaces the plain TCP dial, for example to go through a tunnel.
@@ -77,6 +82,9 @@ type Conn struct {
 
 	pending []Event
 	rearm   func()
+	host    string
+	plain   bool
+	secure  bool
 	name    string
 	version int
 	zrle    *inflater
@@ -124,7 +132,19 @@ func Dial(ctx context.Context, address string, cfg *Config) (*Conn, error) {
 		return nil, err
 	}
 
-	c, err := NewConn(ctx, nc, cfg)
+	host, _, _ := net.SplitHostPort(address)
+
+	c, err := newConn(ctx, nc, cfg, host, false)
+	if errors.Is(err, errSubtype) {
+		nc.Close()
+
+		if nc, err = dial(ctx, "tcp", address); err != nil {
+			return nil, err
+		}
+
+		c, err = newConn(ctx, nc, cfg, host, true)
+	}
+
 	if err != nil {
 		nc.Close()
 
@@ -134,13 +154,20 @@ func Dial(ctx context.Context, address string, cfg *Config) (*Conn, error) {
 	return c, nil
 }
 
+// Secure reports whether the connection is encrypted with TLS.
+func (c *Conn) Secure() bool { return c.secure }
+
 // NewConn logs in over an open connection and asks for the first frame.
 func NewConn(ctx context.Context, nc net.Conn, cfg *Config) (*Conn, error) {
+	return newConn(ctx, nc, cfg, "", false)
+}
+
+func newConn(ctx context.Context, nc net.Conn, cfg *Config, host string, plain bool) (*Conn, error) {
 	if cfg == nil {
 		cfg = &Config{}
 	}
 
-	c := &Conn{nc: nc, r: bufio.NewReaderSize(nc, 64<<10)}
+	c := &Conn{nc: nc, r: bufio.NewReaderSize(nc, 64<<10), host: host, plain: plain}
 
 	c.rearm = func() {
 		deadline := time.Now().Add(handshakeTimeout)

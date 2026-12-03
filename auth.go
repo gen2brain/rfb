@@ -1,10 +1,12 @@
 package rfb
 
 import (
+	"bufio"
 	"crypto/aes"
 	"crypto/des"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"math/big"
@@ -13,10 +15,20 @@ import (
 )
 
 const (
-	secNone  = 1
-	secVNC   = 2
-	secApple = 30
+	secNone     = 1
+	secVNC      = 2
+	secVeNCrypt = 19
+	secApple    = 30
 )
+
+const (
+	subPlain     = 256
+	subX509None  = 260
+	subX509VNC   = 261
+	subX509Plain = 262
+)
+
+var errSubtype = fmt.Errorf("%w: no usable encrypted login", ErrSecurity)
 
 func (c *Conn) security(cfg *Config) (byte, error) {
 	if c.version == 3 {
@@ -51,10 +63,14 @@ func (c *Conn) security(cfg *Config) (byte, error) {
 	}
 
 	offered := slices.Clone(b)
-	order := []byte{secNone, secVNC, secApple}
+	order := []byte{secVeNCrypt, secNone, secVNC, secApple}
 
 	if cfg.User != "" {
-		order = []byte{secNone, secApple, secVNC}
+		order = []byte{secVeNCrypt, secNone, secApple, secVNC}
+	}
+
+	if c.plain {
+		order = order[1:]
 	}
 
 	for _, kind := range order {
@@ -83,6 +99,116 @@ func (c *Conn) authenticate(kind byte, cfg *Config) error {
 		return c.authVNC(cfg)
 	case secApple:
 		return c.authApple(cfg)
+	case secVeNCrypt:
+		return c.authVeNCrypt(cfg)
+	}
+
+	return nil
+}
+
+func (c *Conn) authVeNCrypt(cfg *Config) error {
+	b, err := c.read(2)
+	if err != nil {
+		return err
+	}
+
+	if b[0] != 0 || b[1] < 2 {
+		return fmt.Errorf("%w: VeNCrypt version %d.%d", ErrSecurity, b[0], b[1])
+	}
+
+	if err := c.send([]byte{0, 2}); err != nil {
+		return err
+	}
+
+	if b, err = c.read(1); err != nil {
+		return err
+	}
+
+	if b[0] != 0 {
+		return fmt.Errorf("%w: the server refused VeNCrypt 0.2", ErrSecurity)
+	}
+
+	if b, err = c.read(1); err != nil {
+		return err
+	}
+
+	if b, err = c.read(4 * int(b[0])); err != nil {
+		return err
+	}
+
+	var offered []uint32
+	for i := 0; i+4 <= len(b); i += 4 {
+		offered = append(offered, binary.BigEndian.Uint32(b[i:]))
+	}
+
+	order := []uint32{subX509VNC, subX509None, subX509Plain, secNone, secVNC, subPlain}
+	if cfg.User != "" {
+		order = []uint32{subX509Plain, subX509VNC, subX509None, secNone, secVNC, subPlain}
+	}
+
+	kind := uint32(0)
+
+	for _, want := range order {
+		if slices.Contains(offered, want) {
+			kind = want
+
+			break
+		}
+	}
+
+	if kind == 0 {
+		return fmt.Errorf("%w (the server offers %v)", errSubtype, offered)
+	}
+
+	if err := c.send(binary.BigEndian.AppendUint32(nil, kind)); err != nil {
+		return err
+	}
+
+	if kind >= subX509None {
+		if b, err = c.read(1); err != nil {
+			return err
+		}
+
+		if b[0] != 1 {
+			return fmt.Errorf("%w: the server refused the encrypted login", ErrSecurity)
+		}
+
+		if c.r.Buffered() != 0 {
+			return fmt.Errorf("%w: data before the TLS handshake", ErrProtocol)
+		}
+
+		conf := &tls.Config{}
+		if cfg.TLS != nil {
+			conf = cfg.TLS.Clone()
+		}
+
+		if conf.ServerName == "" {
+			conf.ServerName = c.host
+		}
+
+		secure := tls.Client(c.nc, conf)
+		if err := secure.Handshake(); err != nil {
+			return fmt.Errorf("%w: %w", ErrTLS, err)
+		}
+
+		c.nc = secure
+		c.r = bufio.NewReaderSize(secure, 64<<10)
+		c.secure = true
+	}
+
+	switch kind {
+	case secVNC, subX509VNC:
+		return c.authVNC(cfg)
+	case subPlain, subX509Plain:
+		secret, err := c.password(cfg)
+		if err != nil {
+			return err
+		}
+
+		out := binary.BigEndian.AppendUint32(nil, uint32(len(cfg.User)))
+		out = binary.BigEndian.AppendUint32(out, uint32(len(secret)))
+
+		return c.send(append(append(out, cfg.User...), secret...))
 	}
 
 	return nil
