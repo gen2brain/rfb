@@ -1,0 +1,61 @@
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '0 3 * * *'
+name: Test
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version: [1.24.x, stable]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: 0
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    - name: Install Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ matrix.go-version }}
+        cache: false
+    - name: Gofmt
+      if: matrix.os == 'ubuntu-latest'
+      run: test -z "$(gofmt -l .)"
+    - name: Vet
+      run: go vet ./...
+    - name: Test
+      run: go test ./...
+    - name: Vet arm64 and 386
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        GOARCH=arm64 go vet ./...
+        GOARCH=386 go vet ./...
+    - name: Test 386
+      if: matrix.os == 'ubuntu-latest'
+      run: GOARCH=386 go test ./...
+
+  fuzz:
+    if: github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzReceive, FuzzHandshake]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+        go-version: stable
+        cache: false
+    - name: Fuzz
+      run: go test . -run XXX -fuzz '^${{ matrix.target }}$' -fuzztime 10m -fuzzminimizetime 10s
+    - name: Upload failing input
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzz-${{ matrix.target }}
+        path: testdata/fuzz/
