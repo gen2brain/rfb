@@ -1,6 +1,7 @@
 package rfb
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"context"
@@ -22,6 +23,7 @@ import (
 	"math/bits"
 	mrand "math/rand/v2"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -805,6 +807,7 @@ func TestHandshake(t *testing.T) {
 		{"tls unknown certificate", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subX509None}}, Config{TLS: &tls.Config{ServerName: "vnc.test"}}, ErrTLS},
 		{"tls other name", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subX509None}}, Config{TLS: &tls.Config{ServerName: "other.test", RootCAs: trusted.RootCAs}}, ErrTLS},
 		{"anonymous tls only", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{257, 258, 259}}, Config{Password: secret}, ErrSecurity},
+		{"plain login in the clear", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{subPlain}, user: "ana", password: "sesame12"}, Config{User: "ana", Password: secret}, ErrSecurity},
 		{"plain inside", server{version: "RFB 003.008\n", types: []byte{secVeNCrypt}, subs: []uint32{secVNC}, password: "sesame12"}, Config{Password: secret}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1298,5 +1301,261 @@ func TestRichClipboard(t *testing.T) {
 
 	if err := <-done; !errors.Is(err, ErrProtocol) {
 		t.Errorf("a broken provide: %v", err)
+	}
+}
+
+type replay struct {
+	r *bytes.Reader
+}
+
+func (p *replay) Read(b []byte) (int, error)       { return p.r.Read(b) }
+func (p *replay) Write(b []byte) (int, error)      { return len(b), nil }
+func (p *replay) Close() error                     { return nil }
+func (p *replay) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (p *replay) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (p *replay) SetDeadline(time.Time) error      { return nil }
+func (p *replay) SetReadDeadline(time.Time) error  { return nil }
+func (p *replay) SetWriteDeadline(time.Time) error { return nil }
+
+func message(rects ...[]byte) []byte {
+	msg := []byte{0, 0, 0, byte(len(rects))}
+
+	for _, r := range rects {
+		msg = append(msg, r...)
+	}
+
+	return msg
+}
+
+func FuzzReceive(f *testing.F) {
+	const width, height = 16, 12
+
+	img := picture(width, height, 6)
+	fresh := func() *server { return &server{width: width, height: height} }
+
+	f.Add(message(rawRect(img, width, 0, 0, width, height)))
+	f.Add(message(append(rectHead(2, 2, 4, 4, encCopyRect), 0, 0, 0, 0)))
+	f.Add(message(rreRect(img, width, 0, 0, width, height)))
+	f.Add(message(hextileRect(img, width, 0, 0, width, height, 0), hextileRect(img, width, 0, 0, width, height, 1)))
+
+	for mode := 0; mode < 4; mode++ {
+		f.Add(message(fresh().zrleRect(picture(width, height, []int{0, 1, 4, 100}[mode]), width, 0, 0, width, height, mode)))
+	}
+
+	for _, mode := range []string{"fill", "copy", "palette", "gradient", "jpeg"} {
+		f.Add(message(fresh().tightRect(img, width, 0, 0, width, height, mode, 1, true)))
+	}
+
+	f.Add(message(append(rectHead(1, 1, 2, 2, encCursor), append(bytes.Repeat([]byte{1, 2, 3, 0}, 4), 0xC0, 0x40)...),
+		rectHead(0, 0, 20, 10, encDesktopSize), rectHead(0, 0, 0, 0, encLastRect)))
+	f.Add(message(append(rectHead(0, 0, 24, 16, encExtSize), 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 24, 0, 16, 0, 0, 0, 0)))
+	f.Add([]byte{2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	f.Add(append([]byte{3, 0, 0, 0, 0, 0, 0, 3}, 'a', 0xE9, 'z'))
+
+	var packed bytes.Buffer
+
+	w := zlib.NewWriter(&packed)
+	w.Write([]byte{0, 0, 0, 3, 'h', 'i', 0})
+	w.Close()
+
+	rich := []byte{3, 0, 0, 0}
+	rich = binary.BigEndian.AppendUint32(rich, uint32(-int32(4+packed.Len())))
+	rich = binary.BigEndian.AppendUint32(rich, clipProvide|clipText)
+	f.Add(append(append([]byte{3, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xF8, 1, 0, 0, 1, 0, 0, 0, 0}, rich...), packed.Bytes()...))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		p := &replay{r: bytes.NewReader(data)}
+		c := &Conn{nc: p, r: bufio.NewReaderSize(p, 64<<10)}
+
+		if err := c.resize(width, height); err != nil {
+			t.Fatal(err)
+		}
+
+		for range 64 {
+			if _, err := c.Receive(); err != nil {
+				return
+			}
+		}
+	})
+}
+
+func FuzzHandshake(f *testing.F) {
+	init := make([]byte, 24)
+	binary.BigEndian.PutUint16(init, 8)
+	binary.BigEndian.PutUint16(init[2:], 8)
+	init = append(init[:20], 0, 0, 0, 4, 't', 'e', 's', 't')
+
+	f.Add(append([]byte("RFB 003.008\n\x01\x01\x00\x00\x00\x00"), init...))
+	f.Add(append([]byte("RFB 003.003\n\x00\x00\x00\x01"), init...))
+	f.Add(append(append([]byte("RFB 003.008\n\x01\x02"), make([]byte, 16)...), append([]byte{0, 0, 0, 0}, init...)...))
+	f.Add([]byte("RFB 003.008\n\x01\x13\x00\x02\x00\x01\x00\x00\x01\x05\x01"))
+	f.Add([]byte("RFB 003.008\n\x01\x13\x00\x02\x00\x01\x00\x00\x00\x02"))
+	f.Add(append([]byte("RFB 003.889\n\x01\x1e\x00\x02\x00\x40"), make([]byte, 128)...))
+	f.Add([]byte("RFB 003.008\n\x00\x00\x00\x00\x05wrong"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		cfg := &Config{User: "ana", Password: func() (string, error) { return "sesame12", nil }, TLS: &tls.Config{InsecureSkipVerify: true}}
+
+		if c, err := NewConn(ctx, &replay{r: bytes.NewReader(data)}, cfg); err == nil {
+			c.Receive()
+		}
+	})
+}
+
+func zrleData(rect []byte, flush bool, tiles ...[]byte) []byte {
+	var packed bytes.Buffer
+
+	w := zlib.NewWriter(&packed)
+	for _, tile := range tiles {
+		w.Write(tile)
+	}
+
+	if flush {
+		w.Flush()
+	} else {
+		w.Close()
+	}
+
+	return append(binary.BigEndian.AppendUint32(rect, uint32(packed.Len())), packed.Bytes()...)
+}
+
+func TestBadServer(t *testing.T) {
+	const width, height = 16, 12
+
+	jpeg := (&server{width: width, height: height}).tightRect(picture(width, height, 0), width, 0, 0, width, height, "jpeg", 0, false)
+	binary.BigEndian.PutUint16(jpeg[4:], 8)
+	binary.BigEndian.PutUint16(jpeg[6:], 6)
+
+	junk := zrleData(rectHead(0, 0, 1, 1, encZRLE), true, []byte{1, 9, 9, 9})
+	junk = append(junk, bytes.Repeat([]byte{0x5A}, 2*inflateSlack)...)
+	binary.BigEndian.PutUint32(junk[12:], uint32(len(junk)-16))
+
+	solid := []byte{1, 9, 9, 9}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"JPEG larger than its rectangle", message(jpeg)},
+		{"desktop of 65535x65535", message(rectHead(0, 0, 65535, 65535, encDesktopSize))},
+		{"extended desktop of 65535x65535", message(append(rectHead(0, 0, 65535, 65535, encExtSize), 0, 0, 0, 0))},
+		{"compressed data nobody reads", message(junk)},
+		{"ZRLE after the end of its stream", message(zrleData(rectHead(0, 0, 1, 1, encZRLE), false, solid), zrleData(rectHead(0, 0, 1, 1, encZRLE), false, solid))},
+		{"ZRLE run longer than its tile", message(zrleData(rectHead(0, 0, 2, 2, encZRLE), true, append([]byte{128, 1, 2, 3}, bytes.Repeat([]byte{0xFF}, 1<<16)...)))},
+		{"broken zlib header", message(append(binary.BigEndian.AppendUint32(rectHead(0, 0, 1, 1, encZRLE), 4), 0xFF, 0xFF, 0xFF, 0xFF))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &replay{r: bytes.NewReader(tc.data)}
+			c := &Conn{nc: p, r: bufio.NewReaderSize(p, 64<<10)}
+
+			if err := c.resize(width, height); err != nil {
+				t.Fatal(err)
+			}
+
+			var err error
+
+			for range 8 {
+				if _, err = c.Receive(); err != nil {
+					break
+				}
+			}
+
+			if !errors.Is(err, ErrProtocol) {
+				t.Errorf("error %v, want ErrProtocol", err)
+			}
+		})
+	}
+}
+
+func TestFrameDuringUpdate(t *testing.T) {
+	const width, height = 64, 64
+
+	s := &server{version: "RFB 003.008\n", types: []byte{secNone}, width: width, height: height}
+
+	c, err := connect(t, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	img := picture(width, height, 0)
+	rect := rawRect(img, width, 0, 0, width, height)
+	half := 4 + 12 + len(rect[12:])/2
+	msg := message(rect)
+	more := make(chan bool)
+
+	go func() {
+		defer func() { recover() }()
+
+		s.nc.Write(msg[:half])
+		<-more
+		s.nc.Write(msg[half:])
+	}()
+
+	got := make(chan Event, 1)
+
+	go func() {
+		ev, _ := c.Receive()
+		got <- ev
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+
+	framed := make(chan bool)
+
+	go func() {
+		c.Frame(func([]byte, int, int) {})
+		close(framed)
+	}()
+
+	select {
+	case <-framed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Frame waited for the network")
+	}
+
+	close(more)
+
+	if _, ok := (<-got).(UpdateEvent); !ok {
+		t.Fatal("no update")
+	}
+
+	same(t, c, img, "raw after a pause")
+}
+
+func TestJPEGHeaderSize(t *testing.T) {
+	const width, height = 16, 12
+
+	rect := (&server{width: width, height: height}).tightRect(picture(width, height, 0), width, 0, 0, width, height, "jpeg", 0, false)
+
+	sof := bytes.Index(rect, []byte{0xFF, 0xD8}) + 2
+	for rect[sof+1] != 0xC0 {
+		sof += 2 + int(binary.BigEndian.Uint16(rect[sof+2:]))
+	}
+
+	binary.BigEndian.PutUint16(rect[sof+5:], 8000)
+	binary.BigEndian.PutUint16(rect[sof+7:], 8000)
+
+	p := &replay{r: bytes.NewReader(message(rect))}
+	c := &Conn{nc: p, r: bufio.NewReaderSize(p, 64<<10)}
+
+	if err := c.resize(width, height); err != nil {
+		t.Fatal(err)
+	}
+
+	var before, after runtime.MemStats
+
+	runtime.ReadMemStats(&before)
+	_, err := c.Receive()
+	runtime.ReadMemStats(&after)
+
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("error %v, want ErrProtocol", err)
+	}
+
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > 16<<20 {
+		t.Errorf("a JPEG header of 8000x8000 made the client allocate %d MB", grown>>20)
 	}
 }

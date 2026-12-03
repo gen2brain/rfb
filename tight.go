@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
-
-	"github.com/gen2brain/jpegn"
 )
 
 const (
@@ -77,7 +77,7 @@ func (c *Conn) tightData(stream, size int) ([]byte, error) {
 		return nil, fmt.Errorf("%w: Tight stream: %v", ErrProtocol, err)
 	}
 
-	return out, nil
+	return out, c.tight[stream].done()
 }
 
 func (c *Conn) tightRect(x, y, w, h int) error {
@@ -242,22 +242,59 @@ func (c *Conn) tightJPEG(x, y, w, h int) error {
 		return err
 	}
 
-	img, err := jpegn.Decode(bytes.NewReader(data), &jpegn.Options{ToRGBA: true})
+	size, err := jpeg.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("%w: JPEG: %v", ErrProtocol, err)
 	}
 
-	rgba, ok := img.(*image.RGBA)
-	if !ok || rgba.Rect.Dx() != w || rgba.Rect.Dy() != h {
-		return fmt.Errorf("%w: JPEG of %dx%d for a %dx%d rectangle", ErrProtocol, img.Bounds().Dx(), img.Bounds().Dy(), w, h)
+	if size.Width != w || size.Height != h {
+		return fmt.Errorf("%w: JPEG of %dx%d for a %dx%d rectangle", ErrProtocol, size.Width, size.Height, w, h)
+	}
+
+	var img image.Image
+
+	if c.jpeg != nil {
+		img, err = c.jpeg(data)
+	} else {
+		img, err = jpeg.Decode(bytes.NewReader(data))
+	}
+
+	if err != nil {
+		return fmt.Errorf("%w: JPEG: %v", ErrProtocol, err)
+	}
+
+	bounds := img.Bounds()
+	if bounds.Dx() != w || bounds.Dy() != h {
+		return fmt.Errorf("%w: JPEG of %dx%d for a %dx%d rectangle", ErrProtocol, bounds.Dx(), bounds.Dy(), w, h)
 	}
 
 	for j := 0; j < h; j++ {
 		dst := c.row(x, y+j, w)
-		src := rgba.Pix[j*rgba.Stride:]
 
-		for i := 0; i < w; i++ {
-			dst[i*4], dst[i*4+1], dst[i*4+2] = src[i*4+2], src[i*4+1], src[i*4]
+		switch m := img.(type) {
+		case *image.RGBA:
+			src := m.Pix[m.PixOffset(bounds.Min.X, bounds.Min.Y+j):]
+
+			for i := 0; i < w; i++ {
+				dst[i*4], dst[i*4+1], dst[i*4+2] = src[i*4+2], src[i*4+1], src[i*4]
+			}
+		case *image.YCbCr:
+			for i := 0; i < w; i++ {
+				at, ac := m.YOffset(bounds.Min.X+i, bounds.Min.Y+j), m.COffset(bounds.Min.X+i, bounds.Min.Y+j)
+				r, g, b := color.YCbCrToRGB(m.Y[at], m.Cb[ac], m.Cr[ac])
+				dst[i*4], dst[i*4+1], dst[i*4+2] = b, g, r
+			}
+		case *image.Gray:
+			src := m.Pix[m.PixOffset(bounds.Min.X, bounds.Min.Y+j):]
+
+			for i := 0; i < w; i++ {
+				dst[i*4], dst[i*4+1], dst[i*4+2] = src[i], src[i], src[i]
+			}
+		default:
+			for i := 0; i < w; i++ {
+				r, g, b, _ := img.At(bounds.Min.X+i, bounds.Min.Y+j).RGBA()
+				dst[i*4], dst[i*4+1], dst[i*4+2] = byte(b>>8), byte(g>>8), byte(r>>8)
+			}
 		}
 	}
 

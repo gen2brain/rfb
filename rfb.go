@@ -38,9 +38,14 @@ type Config struct {
 	TLS *tls.Config
 	// Exclusive asks the server to disconnect other viewers.
 	Exclusive bool
+	// JPEG decodes the JPEG pictures of the Tight encoding; nil uses image/jpeg.
+	JPEG JPEGDecoder
 	// Dial replaces the plain TCP dial, for example to go through a tunnel.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
+
+// JPEGDecoder decodes one JPEG picture.
+type JPEGDecoder func(data []byte) (image.Image, error)
 
 // Event is something the server sent: UpdateEvent, ResizeEvent, CursorEvent, BellEvent or ClipboardEvent.
 type Event any
@@ -85,6 +90,7 @@ type Conn struct {
 	pending []Event
 	rearm   func()
 	host    string
+	jpeg    JPEGDecoder
 	screen  []byte
 	rich    bool
 	clip    string
@@ -95,6 +101,10 @@ type Conn struct {
 	zrle    *inflater
 	tight   [4]*inflater
 	scratch []byte
+	canvas  []byte
+	dst     []byte
+	cx, cy  int
+	cw      int
 }
 
 const (
@@ -164,7 +174,7 @@ func Dial(ctx context.Context, address string, cfg *Config) (*Conn, error) {
 // Secure reports whether the connection is encrypted with TLS.
 func (c *Conn) Secure() bool { return c.secure }
 
-// NewConn logs in over an open connection and asks for the first frame.
+// NewConn logs in over an open connection and asks for the first frame; certificate logins need Config.TLS.ServerName.
 func NewConn(ctx context.Context, nc net.Conn, cfg *Config) (*Conn, error) {
 	return newConn(ctx, nc, cfg, "", false)
 }
@@ -174,7 +184,7 @@ func newConn(ctx context.Context, nc net.Conn, cfg *Config, host string, plain b
 		cfg = &Config{}
 	}
 
-	c := &Conn{nc: nc, r: bufio.NewReaderSize(nc, 64<<10), host: host, plain: plain}
+	c := &Conn{nc: nc, r: bufio.NewReaderSize(nc, 64<<10), host: host, plain: plain, jpeg: cfg.JPEG}
 
 	c.rearm = func() {
 		deadline := time.Now().Add(handshakeTimeout)
@@ -192,14 +202,19 @@ func newConn(ctx context.Context, nc net.Conn, cfg *Config, host string, plain b
 	c.rearm()
 
 	stop := context.AfterFunc(ctx, func() { nc.SetDeadline(time.Now()) })
-	defer stop()
 
 	if err := c.handshake(cfg); err != nil {
+		stop()
+
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 
 		return nil, err
+	}
+
+	if !stop() {
+		return nil, ctx.Err()
 	}
 
 	nc.SetDeadline(time.Time{})
@@ -349,7 +364,7 @@ func (c *Conn) handshake(cfg *Config) error {
 }
 
 func (c *Conn) resize(width, height int) error {
-	if width*height > maxPixels {
+	if width < 0 || height < 0 || int64(width)*int64(height) > maxPixels {
 		return fmt.Errorf("%w: desktop of %dx%d", ErrProtocol, width, height)
 	}
 
@@ -388,7 +403,7 @@ func (c *Conn) Size() (width, height int) {
 	return c.width, c.height
 }
 
-// Frame calls f with the picture of the desktop, 4 bytes per pixel in the order B, G, R and an unused byte.
+// Frame calls f with the picture of the desktop, 4 bytes per pixel in the order B, G, R and an unused byte; f must not call methods of c.
 func (c *Conn) Frame(f func(pix []byte, width, height int)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -446,7 +461,7 @@ func (c *Conn) SetClipboard(text string) error {
 	return c.send(msg)
 }
 
-// SetSize asks the server to change its desktop to the size; the answer arrives as a ResizeEvent.
+// SetSize asks the server to change its desktop to the size; a ResizeEvent follows when it does.
 func (c *Conn) SetSize(width, height int) error {
 	c.mu.Lock()
 	screen := c.screen

@@ -141,9 +141,9 @@ func (c *Conn) authVeNCrypt(cfg *Config) error {
 		offered = append(offered, binary.BigEndian.Uint32(b[i:]))
 	}
 
-	order := []uint32{subX509VNC, subX509None, subX509Plain, secNone, secVNC, subPlain}
+	order := []uint32{subX509VNC, subX509None, subX509Plain, secNone, secVNC}
 	if cfg.User != "" {
-		order = []uint32{subX509Plain, subX509VNC, subX509None, secNone, secVNC, subPlain}
+		order = []uint32{subX509Plain, subX509VNC, subX509None, secNone, secVNC}
 	}
 
 	kind := uint32(0)
@@ -201,7 +201,7 @@ func (c *Conn) authVeNCrypt(cfg *Config) error {
 	switch kind {
 	case secVNC, subX509VNC:
 		return c.authVNC(cfg)
-	case subPlain, subX509Plain:
+	case subX509Plain:
 		secret, err := c.password(cfg)
 		if err != nil {
 			return err

@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"io"
 )
 
-const maxRects = 1 << 16
+const (
+	maxRects     = 1 << 16
+	inflateSlack = 1 << 10
+)
 
 type inflater struct {
 	in  bytes.Buffer
@@ -22,13 +26,25 @@ func (z *inflater) open(compressed []byte) error {
 	if z.out == nil {
 		out, err := zlib.NewReader(&z.in)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: zlib: %v", ErrProtocol, err)
 		}
 
 		z.out = out
 	}
 
 	return nil
+}
+
+func (z *inflater) done() error {
+	if z.in.Len() > inflateSlack {
+		return fmt.Errorf("%w: %d compressed bytes left over", ErrProtocol, z.in.Len())
+	}
+
+	return nil
+}
+
+func (c *Conn) target(dst []byte, x, y, w int) {
+	c.dst, c.cx, c.cy, c.cw = dst, x, y, w
 }
 
 func (c *Conn) update() error {
@@ -116,35 +132,47 @@ func (c *Conn) update() error {
 			continue
 		}
 
-		c.mu.Lock()
-
 		if x+w > c.width || y+h > c.height {
-			c.mu.Unlock()
-
 			return fmt.Errorf("%w: rectangle %dx%d at %d,%d outside the %dx%d desktop", ErrProtocol, w, h, x, y, c.width, c.height)
 		}
 
-		switch encoding {
-		case encRaw:
-			err = c.raw(x, y, w, h)
-		case encCopyRect:
-			err = c.copyRect(x, y, w, h)
-		case encRRE:
-			err = c.rre(x, y, w, h)
-		case encHextile:
-			err = c.hextile(x, y, w, h)
-		case encZRLE:
-			err = c.zrleRect(x, y, w, h)
-		case encTight:
-			err = c.tightRect(x, y, w, h)
-		default:
-			err = fmt.Errorf("%w: encoding %d", ErrProtocol, encoding)
-		}
+		if encoding == encCopyRect {
+			if err := c.copyRect(x, y, w, h); err != nil {
+				return err
+			}
+		} else {
+			if need := w * h * 4; cap(c.canvas) < need {
+				c.canvas = make([]byte, need)
+			}
 
-		c.mu.Unlock()
+			c.target(c.canvas[:w*h*4], x, y, w)
 
-		if err != nil {
-			return err
+			switch encoding {
+			case encRaw:
+				err = c.raw(x, y, w, h)
+			case encRRE:
+				err = c.rre(x, y, w, h)
+			case encHextile:
+				err = c.hextile(x, y, w, h)
+			case encZRLE:
+				err = c.zrleRect(x, y, w, h)
+			case encTight:
+				err = c.tightRect(x, y, w, h)
+			default:
+				err = fmt.Errorf("%w: encoding %d", ErrProtocol, encoding)
+			}
+
+			if err != nil {
+				return err
+			}
+
+			c.mu.Lock()
+
+			for j := 0; j < h; j++ {
+				copy(c.pix[((y+j)*c.width+x)*4:((y+j)*c.width+x+w)*4], c.canvas[j*w*4:(j+1)*w*4])
+			}
+
+			c.mu.Unlock()
 		}
 
 		if w > 0 && h > 0 {
@@ -158,7 +186,9 @@ func (c *Conn) update() error {
 }
 
 func (c *Conn) row(x, y, w int) []byte {
-	return c.pix[(y*c.width+x)*4 : (y*c.width+x+w)*4]
+	at := ((y-c.cy)*c.cw + x - c.cx) * 4
+
+	return c.dst[at : at+w*4]
 }
 
 func (c *Conn) fill(x, y, w, h int, pixel []byte) {
@@ -196,6 +226,12 @@ func (c *Conn) copyRect(x, y, w, h int) error {
 	if sx+w > c.width || sy+h > c.height {
 		return fmt.Errorf("%w: copy source outside the desktop", ErrProtocol)
 	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.target(c.pix, 0, 0, c.width)
+	defer c.target(nil, 0, 0, 0)
 
 	if sy < y {
 		for j := h - 1; j >= 0; j-- {
@@ -338,7 +374,18 @@ func (c *Conn) zrleRect(x, y, w, h int) error {
 		return err
 	}
 
-	in := c.zrle.out
+	if err := c.zrleTiles(c.zrle.out, x, y, w, h); err != nil {
+		if errors.Is(err, ErrProtocol) {
+			return err
+		}
+
+		return fmt.Errorf("%w: ZRLE stream: %v", ErrProtocol, err)
+	}
+
+	return c.zrle.done()
+}
+
+func (c *Conn) zrleTiles(in io.Reader, x, y, w, h int) error {
 
 	var (
 		palette [127][3]byte
@@ -346,7 +393,7 @@ func (c *Conn) zrleRect(x, y, w, h int) error {
 		buf     [64 * 64 * 3]byte
 	)
 
-	length := func() (int, error) {
+	length := func(limit int) (int, error) {
 		total := 1
 
 		for {
@@ -355,6 +402,10 @@ func (c *Conn) zrleRect(x, y, w, h int) error {
 			}
 
 			total += int(one[0])
+
+			if total > limit {
+				return 0, fmt.Errorf("%w: ZRLE run past its tile", ErrProtocol)
+			}
 
 			if one[0] != 255 {
 				return total, nil
@@ -437,6 +488,8 @@ func (c *Conn) zrleRect(x, y, w, h int) error {
 
 					run := 1
 
+					var err error
+
 					if kind == 128 {
 						if _, err := io.ReadFull(in, buf[:3]); err != nil {
 							return err
@@ -444,7 +497,7 @@ func (c *Conn) zrleRect(x, y, w, h int) error {
 
 						color = buf[:3]
 
-						if run, err = length(); err != nil {
+						if run, err = length(total - at); err != nil {
 							return err
 						}
 					} else {
@@ -460,7 +513,7 @@ func (c *Conn) zrleRect(x, y, w, h int) error {
 						color = palette[index][:]
 
 						if one[0]&128 != 0 {
-							if run, err = length(); err != nil {
+							if run, err = length(total - at); err != nil {
 								return err
 							}
 						}
