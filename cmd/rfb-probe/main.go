@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"image"
@@ -19,6 +21,7 @@ func main() {
 	pass := flag.String("pass", "", "password")
 	shot := flag.String("screenshot", "", "save the desktop to this PNG")
 	wait := flag.Duration("wait", 5*time.Second, "how long to receive updates")
+	insecure := flag.Bool("insecure", false, "accept any certificate of an encrypted login and print its fingerprint")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -26,7 +29,19 @@ func main() {
 
 	began := time.Now()
 
-	c, err := rfb.Dial(ctx, *addr, &rfb.Config{User: *user, Password: func() (string, error) { return *pass, nil }})
+	cfg := &rfb.Config{User: *user, Password: func() (string, error) { return *pass, nil }}
+
+	if *insecure {
+		cfg.TLS = &tls.Config{InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
+			for _, cert := range state.PeerCertificates {
+				fmt.Printf("certificate %s, SHA-256 %x\n", cert.Subject, sha256.Sum256(cert.Raw))
+			}
+
+			return nil
+		}}
+	}
+
+	c, err := rfb.Dial(ctx, *addr, cfg)
 	if err != nil {
 		fmt.Println("failed:", err)
 		os.Exit(1)
