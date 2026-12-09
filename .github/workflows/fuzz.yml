@@ -1,0 +1,26 @@
+on:
+  schedule:
+    - cron: '17 13 * * *'
+  workflow_dispatch:
+name: Fuzz
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzReceive, FuzzHandshake]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
+      with:
+        go-version: stable
+        cache: false
+    - name: Fuzz
+      run: go test . -run XXX -fuzz '^${{ matrix.target }}$' -fuzztime 10m -fuzzminimizetime 10s
+    - name: Upload failing input
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: fuzz-${{ matrix.target }}
+        path: testdata/fuzz/
